@@ -40,6 +40,7 @@ void setup() {
   } 
   setMuxAddress(0);
   computeHarmonicMultipliers();
+  initPhaseOffsets();
 }
 
 
@@ -57,6 +58,15 @@ void computeHarmonicMultipliers() {
     }
 }
 
+uint16_t phaseOffsets[NUM_HARMONICS];
+
+void initPhaseOffsets() {
+    randomSeed(analogRead(A5)); // floating pin for entropy
+    for (int i = 0; i < NUM_HARMONICS; i++) {
+        phaseOffsets[i] = random(65536);
+    }
+}
+
 inline int16_t generateSample() {
   int32_t mix = 0;
   uint16_t p = basePhase;
@@ -65,7 +75,7 @@ inline int16_t generateSample() {
     uint8_t amp = amplitude[i];
     if (!amp) continue;
 
-    uint16_t hp = p * harmonicMultipliers[i];
+    uint16_t hp = (p + phaseOffsets[i]) * harmonicMultipliers[i];
     int16_t s = sineTable[hp >> 8];
 
     mix += (s * amp) >> 8;
@@ -83,6 +93,8 @@ inline int16_t generateSample() {
 // Smoothing: amplitude = (amplitude * 7 + newTarget) >> 3
 // This weights 7/8 toward the old value (fast decay, slow attack).
 // Swap the weight to (amplitude + newTarget * 7) >> 3 for slow decay instead.
+
+
 void updateAmplitude(int index, int sensorValue) {
   uint8_t target;
 
@@ -100,6 +112,8 @@ void updateAmplitude(int index, int sensorValue) {
   // Weight: 7/8 old + 1/8 new (shift by 3)
   amplitude[index] = (uint8_t)(((uint16_t)amplitude[index] * 3 + target) >> 2);
 }
+
+
 
 // ---------------- SENSOR STEP ----------------
 
