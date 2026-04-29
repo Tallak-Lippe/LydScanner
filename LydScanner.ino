@@ -1,18 +1,8 @@
 #include <I2S.h>
 #include <math.h>
 
-#define TABLE_SIZE 256
-#define NUM_HARMONICS 64
-
-const int sampleRate = 8000;
-const int baseFrequency = 1;
-
-int16_t sineTable[TABLE_SIZE];
-
-uint16_t basePhase = 0;
-uint16_t basePhaseIncrement;
-
-uint8_t amplitude[NUM_HARMONICS];
+#define TABLE_SIZE 256 // Size of precomputed sin table
+#define NUM_HARMONICS 64 //Number of sensors, and number of harmonizing frequencies
 
 // ---------------- SENSOR STATE ----------------
 int sensorValues[64];
@@ -20,36 +10,65 @@ int currentMuxAddress = 0;
 int muxInputPins[4] = {A0, A1, A2, A3};
 int addressPins[4] = {10, 11, 12, 13};
 
+//For calibration
+int sensorMin[64];
+int sensorMax[64];
+int sensorRange[64]; // Precomputed ranges for fast integer mapping
+ 
+// ---------------- AUDIO STATE ----------------
+uint16_t basePhase = 0; 
+uint16_t basePhaseIncrement;
+
+const int baseFrequency = 1;
+const int sampleRate = 8000;
+
+//Precomputed
+int16_t sineTable[TABLE_SIZE];
+uint16_t harmonicMultipliers[64];
+uint16_t phaseOffsets[NUM_HARMONICS];
+
+//Continously changing
+uint8_t amplitude[NUM_HARMONICS];
+
 // ---------------- SETUP ----------------
 void setup() {
   Serial.begin(9600);
 
-  for (int i = 0; i < TABLE_SIZE; i++) {
-    float a = (2.0 * PI * i) / TABLE_SIZE;
-    sineTable[i] = (int16_t)(sin(a) * 32767);
-  }
-
-  if (!I2S.begin(I2S_PHILIPS_MODE, sampleRate, 16)) {
-    while (1);
-  }
-
+  //Setup audio
   basePhaseIncrement = (uint32_t)baseFrequency * 65536UL / sampleRate;
+  computeSineTable();
+  startI2SAudio();
+  computePowerCurveHarmonicMultipliers();
+  computePhaseOffsets();
 
+  //Setup sensors
   for (int i = 0; i < 4; i++) {
     pinMode(addressPins[i], OUTPUT);
   } 
   setMuxAddress(0);
-  computeHarmonicMultipliers();
-  initPhaseOffsets();
   calibrate();
 }
 
 
 
 // ---------------- AUDIO ----------------
-uint16_t harmonicMultipliers[64];
+void computeSineTable() {
+  for (int i = 0; i < TABLE_SIZE; i++) {
+    float a = (2.0 * PI * i) / TABLE_SIZE;
+    sineTable[i] = (int16_t)(sin(a) * 32767);
+  }
+}
 
-void computeHarmonicMultipliers() {
+void startI2SAudio() {
+  if (!I2S.begin(I2S_PHILIPS_MODE, sampleRate, 16)) {
+    Serial.print("Failed to initialize I2S");
+    while (1);
+  }
+}
+
+//Below is a few different ways to distribute the frequencies
+
+void computePianoHarmonicMultipliers() {
     // A1 = 55Hz as lowest note, giving range 55Hz–1976Hz (A1 to B6)
     float lowestFreq = 55.0;
     
@@ -59,10 +78,41 @@ void computeHarmonicMultipliers() {
     }
 }
 
-uint16_t phaseOffsets[NUM_HARMONICS];
+void computeStretchedHarmonicMultipliers() {
+    float lowestFreq = 100.0;
+    float highestFreq = 1500;
+    float stretch = pow(highestFreq / lowestFreq, 1.0 / 63.0); // per-step ratio
 
-void initPhaseOffsets() {
-    randomSeed(analogRead(A5)); // floating pin for entropy
+    for (int i = 0; i < 64; i++) {
+        float freq = lowestFreq * pow(stretch, i);
+        harmonicMultipliers[i] = (uint16_t)(freq + 0.5);
+    }
+}
+
+void computeLinearHarmonicMultipliers() {
+    uint16_t lowFreq  = 50;
+    uint16_t highFreq = 3500;
+
+    for (int i = 0; i < 64; i++) {
+        harmonicMultipliers[i] = lowFreq + i * (highFreq - lowFreq) / 63;
+    }
+}
+
+//This frequency distribution is a mix of logarithmic and linear distribution
+void computePowerCurveHarmonicMultipliers() {
+    uint16_t lowFreq  = 100;
+    uint16_t highFreq = 3500;
+    float gamma = 1.0; // 1.0 = linear, higher = more logarithmic
+
+    for (int i = 0; i < 64; i++) {
+        float t = pow((float)i / 63.0, gamma);
+        harmonicMultipliers[i] = (uint16_t)(lowFreq + t * (highFreq - lowFreq) + 0.5);
+    }
+}
+
+//All harmonics are offset by a random amount to avoid periodic positive interference causing clipping and artifacts
+void computePhaseOffsets() {
+    randomSeed(analogRead(A5)); // floating pin for seed
     for (int i = 0; i < NUM_HARMONICS; i++) {
         phaseOffsets[i] = random(65536);
     }
@@ -88,11 +138,7 @@ inline int16_t generateSample() {
 }
 
 // ---------------- CALIBRATION ----------------
-int sensorMin[64];
-int sensorMax[64];
-// Precomputed ranges for fast integer mapping in updateAmplitude
-// range = sensorMax[i] - sensorMin[i], stored to avoid recomputing
-int sensorRange[64];
+
 
 void readAllSensors(int values[64]) {
   for (int address = 0; address < 16; address++) {
@@ -125,10 +171,10 @@ void calibrate() {
   // Step 1: read minimums (sensors at rest)
   readAllSensors(sensorMin);
 
-  // Step 2: play tone to signal "press sensors now"
+  // Step 2: play tone to signal that sensors should be covered with paper
   playCalibrationTone(3000);
 
-  // Step 3: read maximums (sensors fully pressed)
+  // Step 3: read maximums (sensors covered)
   readAllSensors(sensorMax);
 
   // Step 4: precompute ranges and raise the zero point, guard against division by zero
@@ -159,18 +205,19 @@ void updateAmplitude(int index, int sensorValue) {
     target = (uint8_t)(scaled > 255 ? 255 : scaled);
 
     // Frequency boost for lower notes
-    //int32_t boosted = ((int32_t)target * harmonicMultipliers[0]) / harmonicMultipliers[index];
-    //target = (uint8_t)(boosted > 255 ? 255 : boosted);
+    int32_t boosted = ((int32_t)target * harmonicMultipliers[63]) / harmonicMultipliers[index];
+    target = (uint8_t)(boosted > 255 ? 255 : boosted);
   }
 
-  amplitude[index] = (uint8_t)(((uint16_t)amplitude[index] * 3 + target) >> 2);
+  //Averaging current and last value to smooth the signal
+  amplitude[index] = (uint8_t)(((uint16_t)amplitude[index] * 1 + target) >> 1);
 }
 
 
 
 // ---------------- SENSOR STEP ----------------
 
-
+//Reads the four sensors on the same mux address
 void updateSensorsStep() {
   // Read all 4 mux channels at the current address 
   for (int pin = 0; pin < 4; pin++) {
@@ -224,6 +271,3 @@ void loop() {
   // blocks, this runs far more often, giving sensors plenty of service time.
   updateSensorsStep();
 }
-
-
-
