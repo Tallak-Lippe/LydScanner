@@ -41,6 +41,7 @@ void setup() {
   setMuxAddress(0);
   computeHarmonicMultipliers();
   initPhaseOffsets();
+  calibrate();
 }
 
 
@@ -86,30 +87,82 @@ inline int16_t generateSample() {
   return (int16_t)(mix >> 3);
 }
 
-// ---------------- AMPLITUDE UPDATE ----------------
-// Maps a single sensor reading to amplitude and applies IIR smoothing.
-// Sensor range 300–1023 maps to amplitude 0–255.
-// Values below 300 clamp to 0.
-// Smoothing: amplitude = (amplitude * 7 + newTarget) >> 3
-// This weights 7/8 toward the old value (fast decay, slow attack).
-// Swap the weight to (amplitude + newTarget * 7) >> 3 for slow decay instead.
+// ---------------- CALIBRATION ----------------
+int sensorMin[64];
+int sensorMax[64];
+// Precomputed ranges for fast integer mapping in updateAmplitude
+// range = sensorMax[i] - sensorMin[i], stored to avoid recomputing
+int sensorRange[64];
 
+void readAllSensors(int values[64]) {
+  for (int address = 0; address < 16; address++) {
+    setMuxAddress(address);
+    for (int pin = 0; pin < 4; pin++) {
+      int index = address + pin * 16;
+      values[index] = analogRead(muxInputPins[pin]);
+    }
+  }
+}
+
+void playCalibrationTone(int durationMs) {
+  // Simple blocking tone using I2S — just a mid-range sine at harmonic 440Hz
+  // Used only during setup so blocking is fine
+  uint16_t phase = 0;
+  uint16_t phaseInc = (uint32_t)440 * 65536UL / sampleRate;
+  int totalSamples = (long)sampleRate * durationMs / 1000;
+
+  for (int s = 0; s < totalSamples; s++) {
+    int16_t sample = sineTable[phase >> 8];
+    // Write blocking — fine during calibration
+    while (!I2S.availableForWrite());
+    I2S.write(sample);
+    I2S.write(sample);
+    phase += phaseInc;
+  }
+}
+
+void calibrate() {
+  // Step 1: read minimums (sensors at rest)
+  readAllSensors(sensorMin);
+
+  // Step 2: play tone to signal "press sensors now"
+  playCalibrationTone(3000);
+
+  // Step 3: read maximums (sensors fully pressed)
+  readAllSensors(sensorMax);
+
+  // Step 4: precompute ranges and raise the zero point, guard against division by zero
+  for (int i = 0; i < 64; i++) {
+    int range = sensorMax[i] - sensorMin[i];
+    range = (range > 0) ? range : 1;
+    // Raise the zero point by 30% of range to mask noise
+    sensorMin[i] += (range * 30) / 100;
+    // Recompute range to match the new minimum
+    range = sensorMax[i] - sensorMin[i];
+    sensorRange[i] = (range > 0) ? range : 1;
+  }
+}
+
+// ---------------- AMPLITUDE UPDATE ----------------
+// Maps a single sensor reading to amplitude, based on calibrated values, and applies IIR smoothing.
 
 void updateAmplitude(int index, int sensorValue) {
   uint8_t target;
 
-  if (sensorValue <= 300) {
+  int adjusted = sensorValue - sensorMin[index];
+
+  if (adjusted <= 0) {
     target = 0;
   } else {
-    // Map 300–1023 → 0–255
-    // Range is 723 counts. Multiply by 255 then divide by 723.
-    // Use 32-bit intermediary to avoid overflow (723 * 255 = 184365, fits in int32_t).
-    int32_t scaled = ((int32_t)(sensorValue - 300) * 255) / 723;
+    // Map sensorMin–sensorMax → 0–255, integer only
+    int32_t scaled = ((int32_t)adjusted * 255) / sensorRange[index];
     target = (uint8_t)(scaled > 255 ? 255 : scaled);
+
+    // Frequency boost for lower notes
+    //int32_t boosted = ((int32_t)target * harmonicMultipliers[0]) / harmonicMultipliers[index];
+    //target = (uint8_t)(boosted > 255 ? 255 : boosted);
   }
 
-  // IIR low-pass smoothing — all integer, no floats
-  // Weight: 7/8 old + 1/8 new (shift by 3)
   amplitude[index] = (uint8_t)(((uint16_t)amplitude[index] * 3 + target) >> 2);
 }
 
@@ -171,4 +224,6 @@ void loop() {
   // blocks, this runs far more often, giving sensors plenty of service time.
   updateSensorsStep();
 }
+
+
 
