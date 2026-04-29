@@ -1,3 +1,6 @@
+//Gruppemedlemer: Tallak Lippe, Bertine Hol Meling, Helene Eidal og Runa Raastad
+//Claude og ChatGPT ble brukt under utviklingen av denne koden
+
 #include <I2S.h>
 #include <math.h>
 
